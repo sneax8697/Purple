@@ -1,0 +1,415 @@
+# Purple Messenger - client SMS per Android
+# Salva questo file come: .github/workflows/purple-messenger.yml
+# Il workflow genera l'intero progetto Android e compila l'APK.
+name: Purple Messenger APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Genera il progetto
+        run: |
+          mkdir -p pm/app/src/main/java/com/purple/messenger
+          cd pm
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+            repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+            repositories { google(); mavenCentral() }
+          }
+          rootProject.name = 'PurpleMessenger'
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          EOF
+
+          echo "org.gradle.jvmargs=-Xmx2g" > gradle.properties
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+            namespace 'com.purple.messenger'
+            compileSdk 34
+            defaultConfig {
+              applicationId 'com.purple.messenger'
+              minSdk 26
+              targetSdk 34
+              versionCode 1
+              versionName '1.0'
+            }
+            compileOptions {
+              sourceCompatibility JavaVersion.VERSION_17
+              targetCompatibility JavaVersion.VERSION_17
+            }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-feature android:name="android.hardware.telephony" android:required="false"/>
+            <uses-permission android:name="android.permission.READ_SMS"/>
+            <uses-permission android:name="android.permission.SEND_SMS"/>
+            <uses-permission android:name="android.permission.RECEIVE_SMS"/>
+            <uses-permission android:name="android.permission.RECEIVE_MMS"/>
+            <uses-permission android:name="android.permission.RECEIVE_WAP_PUSH"/>
+            <uses-permission android:name="android.permission.READ_CONTACTS"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <application
+              android:label="Purple Messenger"
+              android:icon="@android:drawable/sym_action_chat"
+              android:theme="@android:style/Theme.Material.Light.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true"
+                android:windowSoftInputMode="adjustResize">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+                <intent-filter>
+                  <action android:name="android.intent.action.SEND"/>
+                  <action android:name="android.intent.action.SENDTO"/>
+                  <category android:name="android.intent.category.DEFAULT"/>
+                  <category android:name="android.intent.category.BROWSABLE"/>
+                  <data android:scheme="sms"/>
+                  <data android:scheme="smsto"/>
+                  <data android:scheme="mms"/>
+                  <data android:scheme="mmsto"/>
+                </intent-filter>
+              </activity>
+              <receiver android:name=".SmsReceiver" android:exported="true"
+                android:permission="android.permission.BROADCAST_SMS">
+                <intent-filter>
+                  <action android:name="android.provider.Telephony.SMS_DELIVER"/>
+                </intent-filter>
+              </receiver>
+              <receiver android:name=".MmsReceiver" android:exported="true"
+                android:permission="android.permission.BROADCAST_WAP_PUSH">
+                <intent-filter>
+                  <action android:name="android.provider.Telephony.WAP_PUSH_DELIVER"/>
+                  <data android:mimeType="application/vnd.wap.mms-message"/>
+                </intent-filter>
+              </receiver>
+              <service android:name=".RespondService" android:exported="true"
+                android:permission="android.permission.SEND_RESPOND_VIA_MESSAGE">
+                <intent-filter>
+                  <action android:name="android.intent.action.RESPOND_VIA_MESSAGE"/>
+                  <category android:name="android.intent.category.DEFAULT"/>
+                  <data android:scheme="sms"/>
+                  <data android:scheme="smsto"/>
+                </intent-filter>
+              </service>
+            </application>
+          </manifest>
+          EOF
+
+          cd app/src/main/java/com/purple/messenger
+
+          cat > MmsReceiver.java <<'EOF'
+          package com.purple.messenger;
+          import android.content.*;
+          public class MmsReceiver extends BroadcastReceiver {
+            public void onReceive(Context c, Intent i) {}
+          }
+          EOF
+
+          cat > RespondService.java <<'EOF'
+          package com.purple.messenger;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.os.IBinder;
+          public class RespondService extends Service {
+            public IBinder onBind(Intent i) { return null; }
+          }
+          EOF
+
+          cat > SmsReceiver.java <<'EOF'
+          package com.purple.messenger;
+          import android.app.*;
+          import android.content.*;
+          import android.os.*;
+          import android.provider.Telephony;
+          import android.telephony.SmsMessage;
+          public class SmsReceiver extends BroadcastReceiver {
+            public void onReceive(Context c, Intent i) {
+              SmsMessage[] ms = Telephony.Sms.Intents.getMessagesFromIntent(i);
+              if (ms == null || ms.length == 0) return;
+              StringBuilder b = new StringBuilder();
+              for (SmsMessage m : ms) b.append(m.getMessageBody());
+              String from = ms[0].getOriginatingAddress();
+              ContentValues v = new ContentValues();
+              v.put("address", from);
+              v.put("body", b.toString());
+              v.put("date", System.currentTimeMillis());
+              v.put("read", 0);
+              try { c.getContentResolver().insert(Telephony.Sms.Inbox.CONTENT_URI, v); } catch (Exception e) {}
+              try {
+                NotificationManager nm = c.getSystemService(NotificationManager.class);
+                nm.createNotificationChannel(new NotificationChannel("msg", "Messaggi", NotificationManager.IMPORTANCE_HIGH));
+                PendingIntent pi = PendingIntent.getActivity(c, 0, new Intent(c, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+                nm.notify((int) System.currentTimeMillis(), new Notification.Builder(c, "msg")
+                  .setSmallIcon(android.R.drawable.sym_action_chat)
+                  .setContentTitle(from).setContentText(b.toString())
+                  .setContentIntent(pi).setAutoCancel(true).build());
+              } catch (Exception e) {}
+              if (MainActivity.onChange != null) new Handler(Looper.getMainLooper()).post(MainActivity.onChange);
+            }
+          }
+          EOF
+
+          cat > MainActivity.java <<'EOF'
+          package com.purple.messenger;
+          import android.Manifest;
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.app.role.RoleManager;
+          import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.database.Cursor;
+          import android.graphics.Color;
+          import android.graphics.drawable.GradientDrawable;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.ContactsContract;
+          import android.provider.Telephony;
+          import android.telephony.SmsManager;
+          import android.text.InputType;
+          import android.view.*;
+          import android.widget.*;
+          import java.text.SimpleDateFormat;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+            static Runnable onChange;
+            static final int P = 0xFF6A1B9A, PL = 0xFFEDE7F6, PM = 0xFFD1C4E9;
+            ListView lv; TextView title, banner; EditText input; LinearLayout composer; Button back, add;
+            ArrayList<String[]> rows = new ArrayList<>();
+            ArrayList<String[]> pending = new ArrayList<>();
+            HashMap<String, String> names = new HashMap<>();
+            String curAddr; long curThread = -1; boolean chat = false;
+            BaseAdapter ad;
+
+            int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
+
+            Button btn(String s) {
+              Button b = new Button(this); b.setText(s); b.setTextColor(Color.WHITE);
+              b.setTextSize(22); b.setBackgroundColor(0); return b;
+            }
+
+            protected void onCreate(Bundle s) {
+              super.onCreate(s);
+              getWindow().setStatusBarColor(P);
+              LinearLayout root = new LinearLayout(this);
+              root.setOrientation(LinearLayout.VERTICAL); root.setBackgroundColor(Color.WHITE);
+              LinearLayout bar = new LinearLayout(this);
+              bar.setBackgroundColor(P); bar.setGravity(Gravity.CENTER_VERTICAL);
+              back = btn("\u2039"); add = btn("+");
+              title = new TextView(this); title.setTextColor(Color.WHITE); title.setTextSize(20);
+              title.setTypeface(null, android.graphics.Typeface.BOLD); title.setPadding(dp(12), 0, 0, 0);
+              bar.addView(back); bar.addView(title, new LinearLayout.LayoutParams(0, -2, 1)); bar.addView(add);
+              banner = new TextView(this); banner.setText("Tocca qui per impostare Purple Messenger come app SMS predefinita");
+              banner.setBackgroundColor(PM); banner.setTextColor(P); banner.setPadding(dp(14), dp(10), dp(14), dp(10));
+              banner.setOnClickListener(v -> askDefault());
+              lv = new ListView(this); lv.setDividerHeight(0);
+              composer = new LinearLayout(this); composer.setGravity(Gravity.CENTER_VERTICAL);
+              composer.setPadding(dp(8), dp(4), dp(8), dp(4)); composer.setBackgroundColor(PL);
+              input = new EditText(this); input.setHint("Messaggio"); input.setMaxLines(4);
+              Button send = btn("\u27A4"); send.setTextColor(P);
+              send.setOnClickListener(v -> send());
+              composer.addView(input, new LinearLayout.LayoutParams(0, -2, 1)); composer.addView(send);
+              root.addView(bar, -1, dp(56)); root.addView(banner, -1, -2);
+              root.addView(lv, new LinearLayout.LayoutParams(-1, 0, 1)); root.addView(composer, -1, -2);
+              setContentView(root);
+
+              ad = new BaseAdapter() {
+                public int getCount() { return rows.size(); }
+                public Object getItem(int i) { return rows.get(i); }
+                public long getItemId(int i) { return i; }
+                public View getView(int i, View v, ViewGroup p) {
+                  String[] r = rows.get(i);
+                  LinearLayout w = new LinearLayout(MainActivity.this);
+                  w.setOrientation(LinearLayout.VERTICAL); w.setPadding(dp(14), dp(8), dp(14), dp(8));
+                  if (!chat) {
+                    TextView a = new TextView(MainActivity.this);
+                    a.setText(name(r[1]) + "  \u00B7  " + r[3]); a.setTextSize(16); a.setTextColor(P);
+                    a.setTypeface(null, android.graphics.Typeface.BOLD);
+                    TextView b = new TextView(MainActivity.this);
+                    b.setText(r[2]); b.setMaxLines(2); b.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                    b.setTextColor(0xFF555555);
+                    w.addView(a); w.addView(b);
+                  } else {
+                    boolean sent = !"1".equals(r[0]);
+                    w.setGravity(sent ? Gravity.END : Gravity.START);
+                    TextView t = new TextView(MainActivity.this);
+                    t.setText(r[1] + "\n" + r[2]); t.setTextSize(15);
+                    t.setMaxWidth((int) (getResources().getDisplayMetrics().widthPixels * 0.78));
+                    t.setPadding(dp(12), dp(8), dp(12), dp(8));
+                    t.setTextColor(sent ? Color.WHITE : 0xFF222222);
+                    GradientDrawable g = new GradientDrawable();
+                    g.setCornerRadius(dp(16)); g.setColor(sent ? P : PM); t.setBackground(g);
+                    w.addView(t);
+                  }
+                  return w;
+                }
+              };
+              lv.setAdapter(ad);
+              lv.setOnItemClickListener((a, v, i, id) -> {
+                if (!chat) {
+                  String[] r = rows.get(i);
+                  try { curThread = Long.parseLong(r[0]); } catch (Exception e) { curThread = -1; }
+                  curAddr = r[1]; chat = true; refresh();
+                }
+              });
+              back.setOnClickListener(v -> onBackPressed());
+              add.setOnClickListener(v -> {
+                EditText e = new EditText(this); e.setHint("Numero di telefono");
+                e.setInputType(InputType.TYPE_CLASS_PHONE);
+                new AlertDialog.Builder(this).setTitle("Nuovo messaggio").setView(e)
+                  .setPositiveButton("Apri", (d, w) -> { String n = e.getText().toString().trim(); if (!n.isEmpty()) openAddr(n); })
+                  .setNegativeButton("Annulla", null).show();
+              });
+              requestPermissions(new String[]{Manifest.permission.READ_SMS, Manifest.permission.SEND_SMS,
+                Manifest.permission.RECEIVE_SMS, Manifest.permission.READ_CONTACTS,
+                Manifest.permission.POST_NOTIFICATIONS}, 1);
+              handleIntent(getIntent());
+            }
+
+            void handleIntent(Intent i) {
+              Uri d = i == null ? null : i.getData();
+              if (d != null && d.getSchemeSpecificPart() != null) {
+                String n = d.getSchemeSpecificPart().split("\\?")[0];
+                if (!n.isEmpty()) {
+                  openAddr(n);
+                  String body = i.getStringExtra("sms_body");
+                  if (body != null) input.setText(body);
+                }
+              }
+            }
+
+            protected void onNewIntent(Intent i) { super.onNewIntent(i); handleIntent(i); }
+
+            void openAddr(String a) {
+              curAddr = a; curThread = -1;
+              try { curThread = Telephony.Threads.getOrCreateThreadId(this, a); } catch (Exception e) {}
+              chat = true; refresh();
+            }
+
+            boolean isDefault() { return getPackageName().equals(Telephony.Sms.getDefaultSmsPackage(this)); }
+
+            void askDefault() {
+              try {
+                if (Build.VERSION.SDK_INT >= 29) {
+                  RoleManager rm = getSystemService(RoleManager.class);
+                  if (rm.isRoleAvailable(RoleManager.ROLE_SMS) && !rm.isRoleHeld(RoleManager.ROLE_SMS))
+                    startActivityForResult(rm.createRequestRoleIntent(RoleManager.ROLE_SMS), 1);
+                } else {
+                  Intent i = new Intent(Telephony.Sms.Intents.ACTION_CHANGE_DEFAULT);
+                  i.putExtra(Telephony.Sms.Intents.EXTRA_PACKAGE_NAME, getPackageName());
+                  startActivityForResult(i, 1);
+                }
+              } catch (Exception e) { Toast.makeText(this, "Impossibile: " + e.getMessage(), Toast.LENGTH_LONG).show(); }
+            }
+
+            String name(String a) {
+              if (a == null) return "?";
+              String n = names.get(a);
+              if (n != null) return n;
+              n = a;
+              try (Cursor c = getContentResolver().query(Uri.withAppendedPath(
+                  ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(a)),
+                  new String[]{"display_name"}, null, null, null)) {
+                if (c != null && c.moveToFirst()) n = c.getString(0);
+              } catch (Exception e) {}
+              names.put(a, n); return n;
+            }
+
+            String fmt(long t) { return new SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()).format(new Date(t)); }
+
+            void refresh() {
+              rows.clear();
+              if (checkSelfPermission(Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED) {
+                try {
+                  if (!chat) {
+                    HashSet<String> seen = new HashSet<>();
+                    try (Cursor c = getContentResolver().query(Telephony.Sms.CONTENT_URI,
+                        new String[]{"thread_id", "address", "body", "date"}, null, null, "date DESC")) {
+                      while (c != null && c.moveToNext() && rows.size() < 300) {
+                        if (seen.add(c.getString(0)))
+                          rows.add(new String[]{c.getString(0), c.getString(1), c.getString(2), fmt(c.getLong(3))});
+                      }
+                    }
+                  } else {
+                    String sel = curThread >= 0 ? "thread_id=?" : "address=?";
+                    String arg = curThread >= 0 ? "" + curThread : curAddr;
+                    try (Cursor c = getContentResolver().query(Telephony.Sms.CONTENT_URI,
+                        new String[]{"type", "date", "body"}, sel, new String[]{arg}, "date ASC")) {
+                      while (c != null && c.moveToNext())
+                        rows.add(new String[]{c.getString(0), fmt(c.getLong(1)), c.getString(2)});
+                    }
+                    for (String[] p : pending) if (p[0].equals(curAddr)) rows.add(new String[]{"2", p[2], p[1]});
+                  }
+                } catch (Exception e) {}
+              }
+              ad.notifyDataSetChanged();
+              if (chat && !rows.isEmpty()) lv.setSelection(rows.size() - 1);
+              title.setText(chat ? name(curAddr) : "Purple Messenger");
+              back.setVisibility(chat ? View.VISIBLE : View.GONE);
+              add.setVisibility(chat ? View.GONE : View.VISIBLE);
+              composer.setVisibility(chat ? View.VISIBLE : View.GONE);
+              banner.setVisibility(!chat && !isDefault() ? View.VISIBLE : View.GONE);
+            }
+
+            void send() {
+              String t = input.getText().toString().trim();
+              if (t.isEmpty() || curAddr == null) return;
+              try {
+                SmsManager sm = Build.VERSION.SDK_INT >= 31 ? getSystemService(SmsManager.class) : SmsManager.getDefault();
+                sm.sendMultipartTextMessage(curAddr, null, sm.divideMessage(t), null, null);
+                input.setText("");
+                try {
+                  ContentValues v = new ContentValues();
+                  v.put("address", curAddr); v.put("body", t); v.put("date", System.currentTimeMillis());
+                  v.put("read", 1); v.put("type", 2);
+                  if (curThread >= 0) v.put("thread_id", curThread);
+                  getContentResolver().insert(Telephony.Sms.Sent.CONTENT_URI, v);
+                } catch (Exception e) {
+                  pending.add(new String[]{curAddr, t, fmt(System.currentTimeMillis())});
+                }
+              } catch (Exception e) {
+                Toast.makeText(this, "Errore invio: " + e.getMessage(), Toast.LENGTH_LONG).show();
+              }
+              refresh();
+            }
+
+            protected void onResume() { super.onResume(); onChange = this::refresh; refresh(); }
+            protected void onPause() { super.onPause(); onChange = null; }
+            protected void onActivityResult(int r, int c, Intent d) { refresh(); }
+            public void onRequestPermissionsResult(int r, String[] p, int[] g) { refresh(); }
+            public void onBackPressed() { if (chat) { chat = false; curAddr = null; refresh(); } else super.onBackPressed(); }
+          }
+          EOF
+
+      - name: Compila l'APK
+        working-directory: pm
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PurpleMessenger-apk
+          path: pm/app/build/outputs/apk/debug/app-debug.apk
